@@ -97,6 +97,26 @@ func TestTransientBlockIsVisualOnly(t *testing.T) {
 	}
 }
 
+func TestBiomeUpdatePreservesBlocksAndRejectsPartialColumns(t *testing.T) {
+	c := client.New("unused", "test", false)
+	client.NewSimulator(c).SetState(jp.StatePlay)
+	m := New()
+	c.Register(m)
+	col := &chunks.Column{X: -2, Z: 5, Sections: []*chunks.Section{chunks.NewEmptySection(), chunks.NewEmptySection()}}
+	m.chunks[chunkKey(col.X, col.Z)] = col
+	col.Sections[0].SetBlockState(15, 15, 15, 1)
+	// ChunkPos stores X in the low word. Each pair is a uniform section.
+	update := func(payload []byte) {
+		m.HandlePacket(&jp.WirePacket{PacketID: (&packets.S2CChunksBiomes{}).ID(), Data: append([]byte{1, 0, 0, 0, 5, 255, 255, 255, 254, byte(len(payload))}, payload...)})
+	}
+	update([]byte{0, 5, 0, 9})
+	update([]byte{0, 3, 0})
+	update([]byte{0, 3, 0, 4, 0, 5})
+	if col.Sections[0].GetBiome(15, 15, 15) != 5 || col.Sections[1].GetBiome(0, 0, 0) != 9 || col.Sections[0].GetBlockState(15, 15, 15) != 1 {
+		t.Fatal("biome update misaddressed, partially applied or replaced block data")
+	}
+}
+
 func TestChunkReplacementClearsOnlyItsBlockEntities(t *testing.T) {
 	m := New()
 	old := discoveryColumn(m, -1, -1)

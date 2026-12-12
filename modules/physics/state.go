@@ -9,6 +9,7 @@ import (
 	"github.com/go-mclib/data/items"
 	"github.com/go-mclib/data/registries"
 	"github.com/go-mclib/data/slots"
+	"github.com/go-mclib/data/trig"
 	"github.com/go-mclib/nbt"
 )
 
@@ -131,7 +132,7 @@ func (m *Module) updatePose(x, y, z float64) {
 	m.poseHeight = desired
 }
 
-func (m *Module) updateSwimming(previousEyeInWater bool, x, y, z float64) {
+func (m *Module) updateSwimming(x, y, z float64) {
 	if m.self.IsFlying() || m.self.IsSpectator() || !m.self.Sprinting() {
 		m.swimming = false
 		return
@@ -141,10 +142,10 @@ func (m *Module) updateSwimming(previousEyeInWater bool, x, y, z float64) {
 		return
 	}
 	kind, _, _ := blocks.FluidState(m.world.GetBlock(int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z))))
-	m.swimming = previousEyeInWater && kind == fluidWater
+	m.swimming = m.fluid.eyeInWater && kind == fluidWater
 }
 
-func (m *Module) updateSprinting(crouching bool, previousEyeInWater bool) {
+func (m *Module) updateSprinting(crouching bool) {
 	s := m.self
 	if !s.Sprinting() {
 		return
@@ -155,11 +156,11 @@ func (m *Module) updateSprinting(crouching bool, previousEyeInWater bool) {
 	if m.swimming {
 		possible = possible && m.fluid.waterHeight > 0 && (forward || m.onGround || s.Sneaking())
 	} else {
-		possible = possible && forward && (flying || m.fluid.waterHeight == 0 || previousEyeInWater) && (!m.horizontalCollision || m.minorHorizontalCollision)
+		possible = possible && forward && (flying || m.fluid.waterHeight == 0 || m.fluid.eyeInWater) && (!m.horizontalCollision || m.minorHorizontalCollision)
 	}
 	if !m.lastSentSprinting {
 		_, itemAllowsSprint := m.itemUseEffects()
-		possible = possible && itemAllowsSprint && (!crouching || previousEyeInWater) && (!s.FallFlying() || previousEyeInWater)
+		possible = possible && itemAllowsSprint && (!crouching || m.fluid.eyeInWater) && (!s.FallFlying() || m.fluid.eyeInWater)
 	}
 	if !possible {
 		s.SetSprinting(false)
@@ -174,15 +175,13 @@ func (m *Module) applyJumpInput(yaw float64) {
 		m.noJumpDelay = 0
 		return
 	}
-	height := m.fluid.waterHeight
-	if m.fluid.lavaHeight > 0 {
-		height = m.fluid.lavaHeight
+	threshold := 0.0
+	if m.onGround {
+		threshold = m.fluid.jumpThreshold()
 	}
-	inWater := m.fluid.waterHeight > 0 && height > 0
-	threshold := m.fluid.jumpThreshold()
-	if inWater && (!m.onGround || height > threshold) || m.fluid.lavaHeight > 0 && (!m.onGround || m.fluid.lavaHeight > threshold) {
+	if max(m.fluid.waterHeight, m.fluid.lavaHeight) > threshold {
 		m.velY += float64(float32(0.04))
-	} else if (m.onGround || inWater && height <= threshold) && m.noJumpDelay == 0 {
+	} else if m.onGround && m.noJumpDelay == 0 {
 		m.jump(m.self, yaw)
 		m.noJumpDelay = 10
 	}
@@ -246,10 +245,7 @@ func (m *Module) applySwimSteering(x, y, z float64, pitch float32) {
 }
 
 func (m *Module) applyGliding(yaw, pitch float32) {
-	// Entity.calculateViewVector retains float products before widening to Vec3.
-	sy, cy := sinCos(float64(-yaw * float32(math.Pi/180)))
-	sp, cp := sinCos(float64(pitch * float32(math.Pi/180)))
-	lookX, lookZ := float64(float32(sy)*float32(cp)), float64(float32(cy)*float32(cp))
+	lookX, lookY, lookZ := trig.ViewVector(yaw, pitch)
 	lookLength, speed := math.Sqrt(lookX*lookX+lookZ*lookZ), math.Sqrt(m.velX*m.velX+m.velZ*m.velZ)
 	lean := float64(pitch * float32(math.Pi/180))
 	lift := math.Cos(lean)
@@ -262,7 +258,7 @@ func (m *Module) applyGliding(yaw, pitch float32) {
 		m.velZ += lookZ * convert / lookLength
 	}
 	if lean < 0 && lookLength > 0 {
-		convert := speed * -sp * 0.04
+		convert := speed * lookY * 0.04
 		m.velX -= lookX * convert / lookLength
 		m.velY += convert * 3.2
 		m.velZ -= lookZ * convert / lookLength

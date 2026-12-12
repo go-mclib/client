@@ -42,10 +42,8 @@ func (m *Module) handleRespawn(pkt *jp.WirePacket) {
 	oldDim, oldGamemode := m.login.DimensionName, m.login.GameMode
 	m.login.DimensionType = d.DimensionType
 	m.login.DimensionName = d.DimensionName
-	m.login.HashedSeed = d.HashedSeed
 	m.login.GameMode = d.GameMode
 	m.login.PreviousGameMode = d.PreviousGameMode
-	m.login.IsDebug = d.IsDebug
 	m.login.IsFlat = d.IsFlat
 	m.login.DeathLocation = d.DeathLocation
 	m.login.PortalCooldown = d.PortalCooldown

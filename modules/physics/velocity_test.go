@@ -30,6 +30,29 @@ func TestServerVelocityLengthIsCapped(t *testing.T) {
 	}
 }
 
+func TestEntityImpulseComposesOnlyOwnMotionAndCapsResult(t *testing.T) {
+	m := New()
+	m.self = self.New()
+	m.setVelocity(1, -0.5, 0.25)
+	add := func(id int32, impulse ns.LpVec3) {
+		t.Helper()
+		wire, err := jp.ToWire(&packets.S2CAddEntityMotion{EntityID: ns.VarInt(id), Impulse: impulse})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.handleEntityMotion(wire)
+	}
+	add(m.self.EntityID()+1, ns.LpVec3{Z: 1})
+	add(m.self.EntityID(), ns.LpVec3{X: 1, Y: -1})
+	if x, y, z := m.Velocity(); x != 2 || y != -1.5 || z != 0.25 {
+		t.Fatalf("composed velocity = %g,%g,%g", x, y, z)
+	}
+	add(m.self.EntityID(), ns.LpVec3{X: 1e10})
+	if x, _, _ := m.Velocity(); math.Abs(x-maxServerVelocity) > 1e-9 {
+		t.Fatalf("large impulse yielded %g, want %g", x, maxServerVelocity)
+	}
+}
+
 func TestTeleportDropsNonFiniteVelocity(t *testing.T) {
 	m := New()
 	m.self = self.New()

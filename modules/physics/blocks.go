@@ -27,16 +27,7 @@ var (
 
 // getBlockFriction returns vanilla Block.getFriction(), widened from float.
 func getBlockFriction(stateID int32) float64 {
-	switch blockName(stateID) {
-	case "minecraft:ice", "minecraft:packed_ice":
-		return float64(float32(0.98))
-	case "minecraft:blue_ice":
-		return float64(float32(0.989))
-	case "minecraft:slime_block":
-		return float64(float32(0.8))
-	default:
-		return defaultBlockFriction
-	}
+	return float64(float32(blocks.Friction(stateID)))
 }
 
 func blockName(stateID int32) string {

@@ -1,14 +1,14 @@
 module github.com/go-mclib/client
 
-go 1.25
+go 1.25.0
 
 require (
 	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
-	github.com/go-mclib/data v0.0.0-20261112211505-360123dc4978
-	github.com/go-mclib/nbt v0.1.1-0.20261112211432-5d6433d23d08
-	github.com/go-mclib/protocol v0.0.0-20261112211446-c9e7c6761849
+	github.com/go-mclib/data v0.0.0-20261212124532-3705082273ae
+	github.com/go-mclib/nbt v0.1.1-0.20261212124248-f3e8c84197f4
+	github.com/go-mclib/protocol v0.0.0-20261212124338-b3c024dff39a
 )
 
 require (
@@ -34,5 +34,5 @@ require (
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	golang.org/x/exp v0.0.0-20251209150349-8475f28825e9 // indirect
 	golang.org/x/sys v0.39.0 // indirect
-	golang.org/x/text v0.32.0 // indirect
+	golang.org/x/text v0.40.0 // indirect
 )

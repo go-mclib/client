@@ -52,6 +52,17 @@ func TestActiveContainerMapsOnlyItsPlayerSection(t *testing.T) {
 	}
 }
 
+func TestJukeboxPlaylistDoesNotOverlapPlayerInventory(t *testing.T) {
+	m := New()
+	applyInventoryPacket(t, m, &packets.S2COpenScreen{WindowID: 2, WindowType: 8})
+	contents := make([]ns.Slot, 27+36)
+	contents[26] = ns.NewSlot(ns.VarInt(items.ID("minecraft:music_disc_flurry")), 1)
+	applyInventoryPacket(t, m, &packets.S2CContainerSetContent{WindowID: 2, Slots: contents})
+	if s := m.Snapshot(); !s.Ready || s.MenuType != MenuJukebox || s.ContainerSlots != 27 || !m.GetSlot(9).IsEmpty() {
+		t.Fatalf("invalid playlist layout: %+v", s)
+	}
+}
+
 func TestLecternSnapshotHasNoInventedPlayerSlots(t *testing.T) {
 	m := New()
 	applyInventoryPacket(t, m, &packets.S2COpenScreen{WindowID: 1, WindowType: ns.VarInt(MenuLectern)})

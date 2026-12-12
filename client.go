@@ -43,6 +43,11 @@ type Client struct {
 	// in play) as a disconnect instead of returning to configuration.
 	TreatTransferAsDisconnect bool
 
+	// AllowTransfer authorizes a server-requested connection to another host.
+	// Nil refuses redirects. Approve only trusted destinations: they receive
+	// the transferred session's cookies. Set before connecting.
+	AllowTransfer func(host string, port uint16) bool
+
 	// reconnection: MaxReconnectAttempts counts consecutive failed attempts
 	// (-1 = unlimited, 0 = never reconnect); ReconnectDelay is the backoff.
 	MaxReconnectAttempts int
@@ -345,10 +350,11 @@ func (c *Client) ConnectAndStart(ctx context.Context) error {
 func (c *Client) runConnectionLoop(ctx context.Context) error {
 	attempts := 0
 	maxAttempts := c.MaxReconnectAttempts
+	var target *transferTarget
 
 	for {
 		c.playReached.Store(false)
-		err := c.connectAndStartOnce(ctx)
+		next, err := c.connectAndStartOnce(ctx, target)
 		if c.stopped.Load() {
 			return nil
 		}
@@ -356,6 +362,13 @@ func (c *Client) runConnectionLoop(ctx context.Context) error {
 			return ctxErr
 		}
 
+		if next != nil {
+			target = next
+			attempts = 0
+			continue
+		}
+		// An ordinary reconnect starts from the configured address, without cookies.
+		target = nil
 		c.Logger.Printf("connection error: %v", err)
 
 		if c.playReached.Load() {
@@ -393,25 +406,36 @@ func (c *Client) runConnectionLoop(ctx context.Context) error {
 	}
 }
 
-func (c *Client) connectAndStartOnce(ctx context.Context) error {
+func (c *Client) connectAndStartOnce(ctx context.Context, target *transferTarget) (*transferTarget, error) {
 	// reset all modules and client state
 	c.blockSequence.Store(0)
 	for _, m := range c.modules {
 		m.Reset()
 	}
 
-	// auth first: an interactive login can outlast the server's login timeout
-	if err := c.initializeAuth(ctx); err != nil {
-		return fmt.Errorf("%w: %w", errDial, err)
+	address, properties, err := parseServerAddress(c.Address)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errDial, err)
+	}
+	intent := intentLogin
+	if target != nil {
+		address, properties = target.address, target.properties
+		intent = intentTransfer
+	} else if err := c.initializeAuth(ctx); err != nil {
+		// An interactive login can outlast the server's login timeout.
+		return nil, fmt.Errorf("%w: %w", errDial, err)
 	}
 
 	transport := jp.NewTCPClient()
 	transport.EnableDebug(c.Verbose)
-	host, port, err := transport.Connect(ctx, c.Address)
+	host, port, err := transport.Connect(ctx, address)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errDial, err)
+		return nil, fmt.Errorf("%w: %w", errDial, err)
 	}
 	l := newLink(transport, host, port, c.Logger.Printf)
+	if target != nil {
+		l.cookies = target.cookies
+	}
 	defer l.close()
 	stopClose := context.AfterFunc(ctx, l.close)
 	defer stopClose()
@@ -421,7 +445,10 @@ func (c *Client) connectAndStartOnce(ctx context.Context) error {
 	defer cancelConn()
 	c.beginSession(connCtx, l)
 
-	c.startLogin()
+	if err := c.startLogin(intentHost(address, properties, host, port), intent); err != nil {
+		c.endSession()
+		return nil, fmt.Errorf("start login: %w", err)
+	}
 	c.fireConnect()
 
 	for {
@@ -433,7 +460,7 @@ func (c *Client) connectAndStartOnce(ctx context.Context) error {
 			c.Logger.Println("read packet error:", err)
 			c.endSession()
 			c.fireDisconnect()
-			return err
+			return nil, err
 		}
 		c.WithPacketState(func() {
 			// modules see each packet in the state it arrived in; the
@@ -447,5 +474,11 @@ func (c *Client) connectAndStartOnce(ctx context.Context) error {
 			}
 			c.handleHandshake(connCtx, state, wire)
 		})
+		if l.next != nil {
+			l.close()
+			c.endSession()
+			c.fireDisconnect()
+			return l.next, nil
+		}
 	}
 }

@@ -89,7 +89,7 @@ func TestHandshakeDrivesSessionsThroughLoginPlayAndTransfer(t *testing.T) {
 		s := fakeServer{t: t, conn: conn}
 		s.expect(packetids.C2SIntentionID, packetids.C2SHelloID)
 		s.send(&packets.S2CLoginFinished{Profile: packets.GameProfile{Name: "tester"}})
-		s.expect(packetids.C2SLoginAcknowledgedID, packetids.C2SCustomPayloadConfigurationID, packetids.C2SClientInformationConfigurationID)
+		s.expect(packetids.C2SLoginAcknowledgedID, packetids.C2SCustomPayloadConfigurationID, packetids.C2SCustomPayloadConfigurationID, packetids.C2SClientInformationConfigurationID)
 		s.send(&packets.S2CFinishConfiguration{})
 		s.expect(packetids.C2SFinishConfigurationID)
 		s.send(&packets.S2CKeepAlivePlay{KeepAliveID: 42})

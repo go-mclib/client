@@ -21,6 +21,18 @@ type commandTree struct {
 }
 type signableArgument struct{ name, text string }
 
+func (m *Module) setCommands(nodes []packets.CommandNode, root ns.VarInt, err error) {
+	m.commandMu.Lock()
+	defer m.commandMu.Unlock()
+	m.commandTreeError = err
+	if err != nil {
+		m.client.Debugf("decode command tree: %v", err)
+		m.commandTree = nil
+		return
+	}
+	m.commandTree = &commandTree{nodes: nodes, root: int(root)}
+}
+
 // Commands returns sorted root literals from the permission-filtered server graph.
 // The graph snapshot is safe concurrently with HandlePacket and lifecycle reset.
 func (m *Module) Commands() ([]string, error) {
@@ -50,7 +62,7 @@ func commandParserMessage() ns.VarInt {
 }
 
 func validCommandInput(command string) error {
-	if len(command) > 32767 || command == "" || strings.HasPrefix(command, "/") {
+	if command == "" || strings.HasPrefix(command, "/") || len(command) > 32767 && utf16Len(command) > 32767 {
 		return errors.New("invalid command length or leading slash")
 	}
 	return validChatLine(command)
@@ -163,10 +175,14 @@ func (t *commandTree) walk(id int, input string, pos int, args []signableArgumen
 // Only parsers whose acceptance and span we can establish are used before a
 // signed descendant. Other commands still use the ordinary unsigned path.
 func commandArgumentEnd(n *packets.CommandNode, input string, start int, allowSelectors bool) (int, error) {
-	switch registries.CommandArgumentType.ByID(int32(n.ParserID)) {
+	parser := registries.CommandArgumentType.ByID(int32(n.ParserID))
+	switch parser {
 	case "minecraft:message":
-		if utf16Len(input[start:]) > 256 {
+		if utf16Len(input[start:]) > maxChatLength {
 			return 0, errors.New("message exceeds 256 UTF-16 units")
+		}
+		if !allowSelectors {
+			return len(input), nil
 		}
 		// MessageArgument ignores missing/unknown selector types, but propagates
 		// every other selector syntax error, even inside otherwise plain text.
@@ -185,16 +201,15 @@ func commandArgumentEnd(n *packets.CommandNode, input string, start int, allowSe
 			return 0, errors.New("entity selector permission is not established; use a player name")
 		}
 		return commandEntityEnd(input, start, n.Properties.Flags)
-	case "brigadier:string":
-		if n.Properties.StringMode == 2 {
-			return len(input), nil
-		}
-		end, _, err := commandString(input, start, n.Properties.StringMode == 1)
+	case "minecraft:greedy_string":
+		return len(input), nil
+	case "minecraft:word", "minecraft:quoted_string":
+		end, _, err := commandString(input, start, parser == "minecraft:quoted_string")
 		if end == start && err == nil {
 			err = errors.New("expected string")
 		}
 		return end, err
-	case "brigadier:bool":
+	case "minecraft:bool":
 		end, token, err := commandString(input, start, false)
 		if err == nil && token != "true" && token != "false" {
 			err = errors.New("expected boolean")

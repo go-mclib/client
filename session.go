@@ -38,6 +38,9 @@ type link struct {
 	transport  *jp.TCPClient
 	host, port string
 	logger     func(format string, args ...any)
+	login      loginOptions                   // owned by the login read loop
+	cookies    map[ns.Identifier]ns.ByteArray // connection-local unless transferred
+	next       *transferTarget
 
 	queue chan queuedPacket
 	mu    sync.Mutex // guards closed and enqueueing

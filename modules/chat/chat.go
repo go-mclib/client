@@ -206,23 +206,25 @@ func (m *Module) chatTypeName(bound packets.ChatTypeBound) string {
 }
 
 func (m *Module) HandlePacket(pkt *jp.WirePacket) {
-	if m.client.State() != jp.StatePlay {
+	switch m.client.State() {
+	case jp.StateConfiguration:
+		if pkt.PacketID == packetids.S2CCommandsConfigurationID {
+			var d packets.S2CCommandsConfiguration
+			err := pkt.ReadInto(&d)
+			m.setCommands(d.Nodes, d.RootIndex, err)
+		}
+		return
+	case jp.StatePlay:
+	default:
 		return
 	}
 	switch pkt.PacketID {
 	case packetids.S2CCommandSuggestionsID:
 		m.handleCommandSuggestions(pkt)
-	case packetids.S2CCommandsID:
-		m.commandMu.Lock()
-		defer m.commandMu.Unlock()
-		var d packets.S2CCommands
-		if err := pkt.ReadInto(&d); err != nil {
-			m.client.Debugf("decode %T: %v", &d, err)
-			m.commandTree = nil
-			m.commandTreeError = err
-			return
-		}
-		m.commandTree, m.commandTreeError = &commandTree{nodes: d.Nodes, root: int(d.RootIndex)}, nil
+	case packetids.S2CCommandsPlayID:
+		var d packets.S2CCommandsPlay
+		err := pkt.ReadInto(&d)
+		m.setCommands(d.Nodes, d.RootIndex, err)
 	case packetids.S2CPlayerChatID:
 		m.handlePlayerChat(pkt)
 	case packetids.S2CSystemChatID:
@@ -476,20 +478,19 @@ func (m *Module) SendCommandContext(ctx context.Context, session *client.Session
 	if len(arguments) == 0 {
 		return session.Write(ctx, &packets.C2SChatCommand{Command: ns.String(command)})
 	}
-	if m.signer == nil {
-		// Vanilla offline sessions send the signed-command envelope with an
-		// empty signature list. The server decides whether unsigned chat is
-		// permitted; never fabricate signatures or claim acceptance.
-		return session.Write(ctx, &packets.C2SChatCommandSigned{
-			Command: ns.String(command), Timestamp: ns.Int64(time.Now().UnixMilli()),
-			Acknowledged: ns.NewFixedBitSet(lastSeenBits),
-		})
-	}
 	salt, err := newSalt()
 	if err != nil {
 		return fmt.Errorf("command salt: %w", err)
 	}
 	timestamp := time.Now()
+	if m.signer == nil {
+		// An offline session has no argument signatures and an empty
+		// LastSeenMessages window, whose checksum is 1.
+		return session.Write(ctx, &packets.C2SChatCommandSigned{
+			Command: ns.String(command), Timestamp: ns.Int64(timestamp.UnixMilli()), Salt: ns.Int64(salt),
+			Acknowledged: ns.NewFixedBitSet(lastSeenBits), Checksum: 1,
+		})
+	}
 	update := m.signer.GenerateAndApplyUpdate()
 	signatures := make([]packets.CommandArgumentSignature, 0, len(arguments))
 	for _, argument := range arguments {

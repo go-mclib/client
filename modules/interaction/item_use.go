@@ -12,7 +12,7 @@ import (
 	ns "github.com/go-mclib/protocol/javaproto/wire"
 )
 
-// BeginItemUse submits one vanilla 26.3 use-item request with the current aim.
+// BeginItemUse submits one vanilla use-item request with the current aim.
 // It neither repeats right clicks nor predicts use, consumption or ammunition.
 // hand is 0 (selected main hand) or 1 (offhand). send must be captured from the
 // caller's session and preserve ordering with ReleaseItemUse. The returned
@@ -46,8 +46,17 @@ func BeginItemUse(c *client.Client, hand int, send func(jp.Packet) error) (Submi
 // Use a captured, surviving session transport, not an already cancelled action
 // context. No current-client lookup is made: cleanup must not target a reconnect.
 func ReleaseItemUse(send func(jp.Packet) error) error {
+	return endItemUse(packets.PlayerActionReleaseUseItem, send)
+}
+
+// CancelItemUse stops using the item without triggering its release effect.
+func CancelItemUse(send func(jp.Packet) error) error {
+	return endItemUse(packets.PlayerActionCancelUseItem, send)
+}
+
+func endItemUse(action ns.VarInt, send func(jp.Packet) error) error {
 	if send == nil {
 		return errors.New("captured session transport is required")
 	}
-	return send(&packets.C2SPlayerAction{Status: packets.PlayerActionReleaseUseItem, Location: ns.Position{}, Face: 0, Sequence: 0})
+	return send(&packets.C2SPlayerAction{Status: action})
 }

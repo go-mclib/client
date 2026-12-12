@@ -6,6 +6,7 @@ import (
 	"github.com/go-mclib/client/modules/collisions"
 	"github.com/go-mclib/client/modules/self"
 	"github.com/go-mclib/client/modules/world"
+	"github.com/go-mclib/data/trig"
 )
 
 // MoveRelative computes the input vector rotated by yaw (Entity.getInputVector).
@@ -29,18 +30,9 @@ func MoveRelative(speed, forward, strafe, yaw float64) (dx, dy, dz float64) {
 	return dx, 0, dz
 }
 
-// Mth uses a float sine table, indexed by a double angle in Minecraft 26.2.
-var sineTable = func() [65536]float32 {
-	var table [65536]float32
-	for i := range table {
-		table[i] = float32(math.Sin(float64(i) / 10430.378350470453))
-	}
-	return table
-}()
-
 func sinCos(angle float64) (float64, float64) {
-	return float64(sineTable[uint64(int64(angle*10430.378350470453))&65535]),
-		float64(sineTable[uint64(int64(angle*10430.378350470453+16384.0))&65535])
+	s, c := trig.SinCos(angle)
+	return float64(s), float64(c)
 }
 
 func sinCosYaw(yaw float64) (float64, float64) {

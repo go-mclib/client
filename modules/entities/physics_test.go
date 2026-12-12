@@ -100,19 +100,74 @@ func TestSteppedMovementPreservesCollisionRouteAndVelocity(t *testing.T) {
 	}
 }
 
-func TestLivingMovementQueuesTargetsAndUsesEntityInterval(t *testing.T) {
+func TestPlayerMovementRedistributesQueuedWeightOverThreeTicks(t *testing.T) {
 	m := New()
-	e := &Entity{ID: 1, TypeName: "minecraft:player", Width: 0.6, Height: 1.8}
+	e := &Entity{ID: 1, TypeName: "minecraft:player"}
 	m.trackEntityLocked(e)
-	e.moveTo(2, 0, 0, 0, 0, false)
+	e.moveTo(3, 0, 0, 0, 0, false)
 	m.TickPhysics()
-	if got := m.PhysicsEntitiesInAABB(0.9, 0, -1, 1.1, 2, 1); len(got) != 1 || got[0].X != 1 {
-		t.Fatalf("player did not use its two-tick update interval: %+v", got)
+	if math.Abs(e.physicsX-1) > 1e-6 {
+		t.Fatalf("first tick = %g, want one third of the movement", e.physicsX)
 	}
-	e.moveTo(4, 0, 0, 0, 0, false)
+	e.moveTo(6, 0, 0, 0, 0, false)
+	// The unfinished segment weighs 4/3 and the new one weighs 2. Advance
+	// by (4/3 + 2)/3 each tick, crossing the old endpoint on the second.
+	for i, want := range []float64{8.0 / 3, 13.0 / 3, 6} {
+		m.TickPhysics()
+		if math.Abs(e.physicsX-want) > 1e-6 {
+			t.Fatalf("tick %d after retarget = %g, want %g", i+1, e.physicsX, want)
+		}
+	}
+}
+
+func TestImmediatePathsReplacePendingStepsFromCurrentPosition(t *testing.T) {
+	m := New()
+	e := &Entity{ID: 1, TypeName: "minecraft:zombie"}
+	m.trackEntityLocked(e)
+	e.moveTo(3, 0, 0, 0, 0, false)
 	m.TickPhysics()
-	if got := m.PhysicsEntitiesInAABB(1.9, 0, -1, 2.1, 2, 1); len(got) != 1 || got[0].X != 2 {
-		t.Fatalf("new target replaced unfinished queued segment: %+v", got)
+	// The delta starts at the codec base (3), but interpolation starts at 1.
+	m.handleMoveEntityPos(equipmentPacket(t, &packets.S2CMoveEntityPos{
+		EntityID: 1, Delta: packets.VecDelta{StartImmediately: true, Steps: []packets.VecDeltaStep{{Ticks: 1, X: 4096}}},
+	}))
+	m.TickPhysics()
+	if e.X != 4 || math.Abs(e.physicsX-2) > 1e-6 {
+		t.Fatalf("immediate delta target=%g interpolated=%g, want 4 and 2", e.X, e.physicsX)
+	}
+	m.handleEntityPositionSync(equipmentPacket(t, &packets.S2CEntityPositionSync{
+		EntityID: 1, HeadYaw: -45, Yaw: 90, Path: packets.PositionPath{
+			StartImmediately: true, Steps: []packets.PositionStep{{X: 2, Z: 6, TickOffset: 4}},
+		},
+	}))
+	m.TickPhysics()
+	if e.HeadYaw != -45 || e.Yaw != 90 || math.Abs(e.physicsX-2) > 1e-6 || math.Abs(e.physicsZ-2) > 1e-6 {
+		t.Fatalf("immediate absolute sync = %+v", e)
+	}
+}
+
+func TestTrackedMotionAddsToVelocityAndUpdatesHeadIndependently(t *testing.T) {
+	c := client.New("unused", "test", false)
+	client.NewSimulator(c).SetState(jp.StatePlay)
+	m := New()
+	c.Register(m)
+	e := &Entity{ID: 7, TypeName: "minecraft:zombie", Yaw: 32}
+	m.trackEntityLocked(e)
+	var reported *Entity
+	m.OnEntityVelocity(func(e *Entity) { reported = e })
+	m.HandlePacket(equipmentPacket(t, &packets.S2CSetEntityMotion{EntityID: 7, Velocity: ns.LpVec3{X: 1, Z: 1}}))
+	m.HandlePacket(equipmentPacket(t, &packets.S2CAddEntityMotion{EntityID: 7, Impulse: ns.LpVec3{X: 1, Y: -1}}))
+	if reported == nil || reported.VelX != 2 || reported.VelY != -1 || reported.VelZ != 1 {
+		t.Fatalf("composed velocity = %+v", reported)
+	}
+	m.HandlePacket(equipmentPacket(t, &packets.S2CRotateHead{EntityID: 7, HeadYaw: 64}))
+	if e.HeadYaw != 90 || e.Yaw != 32 {
+		t.Fatalf("head=%g body=%g, want 90 and 32", e.HeadYaw, e.Yaw)
+	}
+	m.HandlePacket(equipmentPacket(t, &packets.S2CTickingState{TickRate: 40}))
+	e.moveTo(3, 0, 0, 0, 0, false)
+	m.TickPhysics()
+	if math.Abs(e.physicsX-2) > 1e-6 {
+		t.Fatalf("40 TPS interpolation = %g, want 2", e.physicsX)
 	}
 }
 

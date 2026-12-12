@@ -1,6 +1,7 @@
 package world
 
 import (
+	"bytes"
 	"sync"
 
 	"github.com/go-mclib/client"
@@ -111,6 +112,13 @@ func (m *Module) HandlePacket(pkt *jp.WirePacket) {
 		}
 	case packetids.S2CLevelChunkWithLightID:
 		m.handleChunkData(pkt)
+	case packetids.S2CChunksBiomesID:
+		var d packets.S2CChunksBiomes
+		if m.client.Decode(pkt, &d) {
+			for _, update := range d.Chunks {
+				m.replaceBiomes(update)
+			}
+		}
 	case packetids.S2CForgetLevelChunkID:
 		m.handleUnloadChunk(pkt)
 	case packetids.S2CBlockUpdateID:
@@ -167,6 +175,43 @@ func (m *Module) handleChunkData(pkt *jp.WirePacket) {
 
 	for _, cb := range m.onChunkLoad {
 		cb(cx, cz)
+	}
+}
+
+func (m *Module) replaceBiomes(update packets.ChunkBiomeData) {
+	key := chunkKey(update.X, update.Z)
+	m.mu.RLock()
+	col := m.chunks[key]
+	m.mu.RUnlock()
+	if col == nil {
+		return
+	}
+
+	// Decode the whole column before publishing any part of it.
+	data := bytes.NewReader(update.Data)
+	buf := ns.NewReaderFrom(data)
+	palettes := make([]*chunks.PalettedContainer, len(col.Sections))
+	for i := range palettes {
+		palettes[i] = chunks.NewBiomeContainer(0)
+		if err := palettes[i].Decode(buf); err != nil {
+			m.client.Logger.Printf("invalid biome section %d at (%d, %d): %v", i, update.X, update.Z, err)
+			return
+		}
+	}
+	if data.Len() != 0 {
+		m.client.Logger.Printf("trailing biome data at (%d, %d): %d bytes", update.X, update.Z, data.Len())
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.chunks[key] != col {
+		return
+	}
+	for i, palette := range palettes {
+		if col.Sections[i] == nil {
+			col.Sections[i] = chunks.NewEmptySection()
+		}
+		col.Sections[i].Biomes = palette
 	}
 }
 

@@ -10,32 +10,33 @@ import (
 type MenuType int32
 
 const (
-	MenuPlayer       MenuType = -1
-	MenuGeneric9x1   MenuType = 0
-	MenuGeneric9x2   MenuType = 1
-	MenuGeneric9x3   MenuType = 2
-	MenuGeneric9x4   MenuType = 3
-	MenuGeneric9x5   MenuType = 4
-	MenuGeneric9x6   MenuType = 5
-	MenuGeneric3x3   MenuType = 6
-	MenuCrafter3x3   MenuType = 7
-	MenuAnvil        MenuType = 8
-	MenuBeacon       MenuType = 9
-	MenuBlastFurnace MenuType = 10
-	MenuBrewingStand MenuType = 11
-	MenuCrafting     MenuType = 12
-	MenuEnchantment  MenuType = 13
-	MenuFurnace      MenuType = 14
-	MenuGrindstone   MenuType = 15
-	MenuHopper       MenuType = 16
-	MenuLectern      MenuType = 17
-	MenuLoom         MenuType = 18
-	MenuMerchant     MenuType = 19
-	MenuShulkerBox   MenuType = 20
-	MenuSmithing     MenuType = 21
-	MenuSmoker       MenuType = 22
-	MenuCartography  MenuType = 23
-	MenuStonecutter  MenuType = 24
+	MenuPlayer     MenuType = -1
+	MenuGeneric9x1 MenuType = iota - 1
+	MenuGeneric9x2
+	MenuGeneric9x3
+	MenuGeneric9x4
+	MenuGeneric9x5
+	MenuGeneric9x6
+	MenuGeneric3x3
+	MenuCrafter3x3
+	MenuJukebox
+	MenuAnvil
+	MenuBeacon
+	MenuBlastFurnace
+	MenuBrewingStand
+	MenuCrafting
+	MenuEnchantment
+	MenuFurnace
+	MenuGrindstone
+	MenuHopper
+	MenuLectern
+	MenuLoom
+	MenuMerchant
+	MenuShulkerBox
+	MenuSmithing
+	MenuSmoker
+	MenuCartography
+	MenuStonecutter
 )
 
 type containerState struct {
@@ -69,7 +70,7 @@ func menuSlots(menu MenuType) (own, player int) {
 		return 1, 0
 	case MenuLoom, MenuSmithing:
 		return 4, PlayerInvSlots
-	case MenuShulkerBox:
+	case MenuShulkerBox, MenuJukebox:
 		return 27, PlayerInvSlots
 	default:
 		return -1, 0

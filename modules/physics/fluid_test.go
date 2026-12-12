@@ -88,23 +88,49 @@ func TestWaterloggedAndBubbleCellsAreFullSourceFluid(t *testing.T) {
 	}
 }
 
+func TestFluidCameraHeightBelowSolidBlock(t *testing.T) {
+	w := fluidTestWorld{{0, 0, 0}: fluidTestState(t, "water", nil), {0, 1, 0}: fluidTestState(t, "stone", nil)}
+	water, _ := scanFluids(w, 0.5, 0, 0.5, collisions.PlayerWidth, 1.8, 0.95)
+	if !water.eyesInside || water.height >= 0.95 {
+		t.Fatalf("only the camera should see a full source under a ceiling: %+v", water)
+	}
+	w[[3]int{0, 0, 0}] = fluidTestState(t, "water", map[string]string{"level": "8"})
+	water, _ = scanFluids(w, 0.5, 0, 0.5, collisions.PlayerWidth, 1.8, 0.95)
+	if water.eyesInside {
+		t.Fatal("falling water must not get source camera height")
+	}
+}
+
+func TestOpposingFluidCurrentsCombineBeforeMinimumImpulse(t *testing.T) {
+	water := fluidTracker{x: 1, count: 4}
+	lava := fluidTracker{x: -1, count: 1}
+	x, _, _ := combinedImpulse(water, lava, 0, 0, lavaFlowScale)
+	if x != 0.0045000000000000005 {
+		t.Fatalf("combined shallow impulse = %g", x)
+	}
+	x, _, _ = combinedImpulse(water, fluidTracker{}, 0, 0, lavaFlowScale)
+	if x != waterFlowScale/4 {
+		t.Fatalf("above horizontal threshold impulse = %g", x)
+	}
+}
+
 func TestFluidCurrentsAverageStationaryCellsAndPreserveMinimumImpulse(t *testing.T) {
 	source := fluidTestState(t, "water", map[string]string{"level": "0"})
 	flowing := fluidTestState(t, "water", map[string]string{"level": "1"})
 	w := fluidTestWorld{{0, 0, 0}: source, {1, 0, 0}: source, {2, 0, 0}: flowing}
 	water, _ := scanFluids(w, 1, 0, 0.5, collisions.PlayerWidth, 1.8, float64(float32(1.62)))
-	x, y, z := water.impulse(0.1, 0, waterFlowScale)
+	x, y, z := combinedImpulse(water, fluidTracker{}, 0.1, 0, lavaFlowScale)
 	if x != 0.007 || y != 0 || z != 0 {
 		t.Fatalf("current over one still/one moving cell = %g,%g,%g", x, y, z)
 	}
 	// Shallow immersion scales the direction before averaging; resting entities
 	// get the minimum current, but already moving entities do not.
 	water, _ = scanFluids(w, 1, 0.8, 0.5, collisions.PlayerWidth, 1.8, float64(float32(1.62)))
-	x, _, _ = water.impulse(0, 0, waterFlowScale)
+	x, _, _ = combinedImpulse(water, fluidTracker{}, 0, 0, lavaFlowScale)
 	if x != 0.0045000000000000005 {
 		t.Fatalf("minimum shallow impulse = %.17g", x)
 	}
-	x, _, _ = water.impulse(0.1, 0, waterFlowScale)
+	x, _, _ = combinedImpulse(water, fluidTracker{}, 0.1, 0, lavaFlowScale)
 	want := float64(float32(8.0 / 9.0))
 	want -= 0.8
 	want /= 2
@@ -113,7 +139,7 @@ func TestFluidCurrentsAverageStationaryCellsAndPreserveMinimumImpulse(t *testing
 		t.Fatalf("moving shallow impulse = %.17g, want %.17g", x, want)
 	}
 	water, _ = scanFluids(w, 1, float64(float32(8.0/9.0))-0.002, 0.5, collisions.PlayerWidth, 1.8, float64(float32(1.62)))
-	x, _, _ = water.impulse(0, 0, waterFlowScale)
+	x, _, _ = combinedImpulse(water, fluidTracker{}, 0, 0, lavaFlowScale)
 	if x != 0 {
 		t.Fatalf("sub-threshold accumulated flow incorrectly receives minimum: %g", x)
 	}

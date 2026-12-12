@@ -25,8 +25,8 @@ func testCommandGraph() *commandTree {
 	return &commandTree{root: 0, nodes: []packets.CommandNode{
 		{Children: []ns.VarInt{1, 4, 5, 6, 8}},
 		{Flags: lit, Name: "msg", Children: []ns.VarInt{2}},
-		{Flags: arg, Name: "targets", ParserID: 6, Properties: packets.CommandParserProperties{Flags: 2}, Children: []ns.VarInt{3}},
-		{Flags: arg | exec, Name: "message", ParserID: 20},
+		{Flags: arg, Name: "targets", ParserID: ns.VarInt(registries.CommandArgumentType.Get("minecraft:entity")), Properties: packets.CommandParserProperties{Flags: 2}, Children: []ns.VarInt{3}},
+		{Flags: arg | exec, Name: "message", ParserID: commandParserMessage()},
 		{Flags: lit | redirect, Name: "tell", Redirect: 1},
 		{Flags: lit | exec, Name: "help"},
 		{Flags: lit, Name: "execute", Children: []ns.VarInt{7}},
@@ -35,13 +35,52 @@ func testCommandGraph() *commandTree {
 	}}
 }
 
-// decodeCommandTree decodes a crafted S2CCommands body the way HandlePacket does.
+// decodeCommandTree decodes a crafted command graph the way HandlePacket does.
 func decodeCommandTree(raw []byte) (*commandTree, error) {
-	var d packets.S2CCommands
+	var d packets.S2CCommandsPlay
 	if err := d.Read(ns.NewReader(raw)); err != nil {
 		return nil, err
 	}
 	return &commandTree{nodes: d.Nodes, root: int(d.RootIndex)}, nil
+}
+
+func TestConfigurationCommandsCarryIntoPlayUntilReplaced(t *testing.T) {
+	m, remote := commandSocket(t)
+	sim := client.NewSimulator(m.client)
+	sim.SetState(jp.StateConfiguration)
+	config, err := jp.ToWire(&packets.S2CCommandsConfiguration{Nodes: []packets.CommandNode{
+		{Children: []ns.VarInt{1}},
+		{Flags: packets.CommandNodeLiteral, Name: "send", Children: []ns.VarInt{2}},
+		{Flags: packets.CommandNodeArgument, ParserID: ns.VarInt(registries.CommandArgumentType.Get("minecraft:quoted_string")), Name: "to", Children: []ns.VarInt{3}},
+		{Flags: packets.CommandNodeArgument | packets.CommandNodeExecutable, ParserID: commandParserMessage(), Name: "text"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.HandlePacket(config)
+	sim.SetState(jp.StatePlay)
+	sim.Play()
+	if err := m.SendCommand(`send "two words" @a[not_a_selector]`); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := jp.ReadWirePacketFrom(remote, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signed packets.C2SChatCommandSigned
+	if err := wire.ReadInto(&signed); err != nil || signed.Checksum != 1 || len(signed.ArgumentSignatures) != 0 {
+		t.Fatalf("offline command from configured graph = %+v, %v", signed, err)
+	}
+	play, err := jp.ToWire(&packets.S2CCommandsPlay{Nodes: []packets.CommandNode{
+		{Children: []ns.VarInt{1}}, {Flags: packets.CommandNodeLiteral, Name: "help"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.HandlePacket(play)
+	if names, err := m.Commands(); err != nil || len(names) != 1 || names[0] != "help" {
+		t.Fatalf("commands after play update = %q, %v", names, err)
+	}
 }
 
 func TestCommandArgumentSpansAndRedirect(t *testing.T) {
@@ -76,7 +115,7 @@ func TestCommandTreeRawDecodingAndInvalidBounds(t *testing.T) {
 	b.WriteByte(6)
 	b.WriteVarInt(0)
 	b.WriteString("message")
-	b.WriteVarInt(20)
+	b.WriteVarInt(commandParserMessage())
 	b.WriteVarInt(0)
 	tree, err := decodeCommandTree(b.Bytes())
 	if err != nil {
@@ -107,6 +146,12 @@ func TestCommandTreeAcceptsNewRegistryParsersWithoutLosingAlignment(t *testing.T
 		b.WriteVarInt(0)
 		b.WriteString(ns.String(name))
 		b.WriteVarInt(ns.VarInt(registries.CommandArgumentType.Get(name)))
+		switch name {
+		case "minecraft:context_float_provider", "minecraft:context_int_provider":
+			b.WriteVarInt(6) // command_compute_default
+		case "minecraft:slot_source":
+			b.WriteVarInt(5) // command_slot_source
+		}
 	}
 	b.WriteVarInt(0)
 	tree, err := decodeCommandTree(b.Bytes())
@@ -115,7 +160,7 @@ func TestCommandTreeAcceptsNewRegistryParsersWithoutLosingAlignment(t *testing.T
 	}
 	for i, name := range names {
 		if string(tree.nodes[i+1].Name) != name {
-			t.Fatalf("singleton parser consumed the following node: %+v", tree.nodes[i+1])
+			t.Fatalf("parser lost alignment: %+v", tree.nodes[i+1])
 		}
 	}
 }
@@ -313,12 +358,12 @@ func TestCommandTreeRetainsEntityRestrictions(t *testing.T) {
 	b.WriteVarInt(1)
 	b.WriteVarInt(3)
 	b.WriteString("target")
-	b.WriteVarInt(6)
+	b.WriteVarInt(ns.VarInt(registries.CommandArgumentType.Get("minecraft:entity")))
 	b.WriteByte(3)
 	b.WriteByte(6)
 	b.WriteVarInt(0)
 	b.WriteString("message")
-	b.WriteVarInt(20)
+	b.WriteVarInt(commandParserMessage())
 	b.WriteVarInt(0)
 	tree, err := decodeCommandTree(b.Bytes())
 	if err != nil {
@@ -366,11 +411,11 @@ func TestRejectedCommandsDoNotAdvanceSigningChain(t *testing.T) {
 		t.Fatal("level 1 incorrectly granted selector permission")
 	}
 	permissions.level = 2
-	m.commandTree.nodes[2].ParserID = 16
+	m.commandTree.nodes[2].ParserID = ns.VarInt(registries.CommandArgumentType.Get("minecraft:nbt_tag"))
 	if err := m.SendCommand("msg {} hello"); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("unsupported predecessor guessed a successful parse: %v", err)
 	}
-	m.commandTree.nodes[2].ParserID = 6
+	m.commandTree.nodes[2].ParserID = ns.VarInt(registries.CommandArgumentType.Get("minecraft:entity"))
 	m.commandTree.nodes[1].Children = []ns.VarInt{2, 3}
 	if err := m.SendCommand("msg alice hello"); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("competing argument parsers guessed a successful branch: %v", err)

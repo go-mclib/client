@@ -12,6 +12,7 @@ import (
 	dataentities "github.com/go-mclib/data/entities"
 	"github.com/go-mclib/data/packets"
 	"github.com/go-mclib/data/registries"
+	"github.com/go-mclib/data/trig"
 	jp "github.com/go-mclib/protocol/javaproto"
 	ns "github.com/go-mclib/protocol/javaproto/wire"
 )
@@ -52,7 +53,7 @@ func (e *Entity) moveDelta(delta packets.VecDelta, yaw, pitch float32) {
 		e.moveTo(decodeEntityDelta(e.X, int16(delta.X)), decodeEntityDelta(e.Y, int16(delta.Y)), decodeEntityDelta(e.Z, int16(delta.Z)), yaw, pitch, false)
 		return
 	}
-	path := packets.PositionPath{Steps: make([]packets.PositionStep, len(delta.Steps))}
+	path := packets.PositionPath{Steps: make([]packets.PositionStep, len(delta.Steps)), StartImmediately: delta.StartImmediately}
 	x, y, z := e.X, e.Y, e.Z
 	for i, step := range delta.Steps {
 		x = decodeEntityDelta(x, int16(step.X))
@@ -63,8 +64,8 @@ func (e *Entity) moveDelta(delta packets.VecDelta, yaw, pitch float32) {
 	e.movePath(path, yaw, pitch, false)
 }
 
-// Living entities use Java's queued SteppedInterpolationHandler, including
-// tick offsets and backlog catch-up. Boats retain linear interpolation.
+// SteppedInterpolationHandler spreads all pending steps across one interpolation
+// interval, using tick offsets as weights. Boats retain linear interpolation.
 func (e *Entity) movePath(path packets.PositionPath, yaw, pitch float32, absolute bool) {
 	x, y, z := float64(path.X), float64(path.Y), float64(path.Z)
 	if len(path.Steps) > 0 {
@@ -81,45 +82,53 @@ func (e *Entity) movePath(path packets.PositionPath, yaw, pitch float32, absolut
 	if e.TypeName == "minecraft:shulker" || !living && !IsBoat(e.TypeName) || absolute && dx*dx+dy*dy+dz*dz > 4096 {
 		e.physicsX, e.physicsY, e.physicsZ = x, y, z
 		e.interpolationSteps = 0
-		e.positionSteps = nil
-		e.remainingTicks = 0
-		e.interpolationSpeed = 1
+		e.cancelPath()
 		return
 	}
 	if !living {
 		e.interpolationSteps = 3
 		return
 	}
-	if len(e.positionSteps) == 0 {
-		e.stepStartX, e.stepStartY, e.stepStartZ = e.physicsX, e.physicsY, e.physicsZ
-		e.currentStepTicks = 1
-		e.remainingTicks = 0
-		e.interpolationSpeed = 1
+	if path.StartImmediately {
+		e.cancelPath()
 	}
 	if len(e.positionSteps)+max(len(path.Steps), 1) > maxPositionSteps {
 		// Only the physics tick drains the queue. Without it (or while it is
 		// paused) a backlog would grow per move packet; snap to the target.
 		e.physicsX, e.physicsY, e.physicsZ = x, y, z
-		e.positionSteps = nil
-		e.remainingTicks = 0
-		e.interpolationSpeed = 1
+		e.cancelPath()
 		return
 	}
+	first := len(e.positionSteps) == 0
+	interval := e.interpolationInterval()
 	if len(path.Steps) == 0 || samePosition {
 		e.positionSteps = append(e.positionSteps, packets.PositionStep{
-			X: ns.Float64(x), Y: ns.Float64(y), Z: ns.Float64(z), TickOffset: ns.VarInt(e.interpolationInterval()),
+			X: ns.Float64(x), Y: ns.Float64(y), Z: ns.Float64(z), TickOffset: ns.VarInt(interval),
 		})
-		e.remainingTicks += e.interpolationInterval()
+		e.totalWeight += interval
 	} else {
-		if len(e.positionSteps) == 0 {
+		if first {
 			e.positionSteps = path.Steps
 		} else {
 			e.positionSteps = append(e.positionSteps, path.Steps...)
 		}
 		for _, step := range path.Steps {
-			e.remainingTicks += float32(step.TickOffset)
+			e.totalWeight += float32(step.TickOffset)
 		}
 	}
+	if first {
+		e.currentStepWeight = float32(e.positionSteps[0].TickOffset)
+	}
+	e.remainingTicks = interval
+	// Player.createInterpolationHandler overrides its two-tick update interval.
+	if e.TypeName == "minecraft:player" {
+		e.remainingTicks = 3
+	}
+}
+
+func (e *Entity) cancelPath() {
+	e.positionSteps = nil
+	e.remainingTicks, e.totalWeight, e.currentStepWeight = 0, 0, 0
 }
 
 // maxPositionSteps caps the queued interpolation backlog of one entity.
@@ -135,34 +144,31 @@ func (e *Entity) interpolationInterval() float32 {
 	}
 }
 
-func (e *Entity) tickPositionPath() {
-	for len(e.positionSteps) > 0 {
-		step := e.positionSteps[0]
-		offset := float32(step.TickOffset)
-		if e.currentStepTicks < offset {
-			alpha := float64(e.currentStepTicks / offset)
-			e.physicsX = e.stepStartX + alpha*(float64(step.X)-e.stepStartX)
-			e.physicsY = e.stepStartY + alpha*(float64(step.Y)-e.stepStartY)
-			e.physicsZ = e.stepStartZ + alpha*(float64(step.Z)-e.stepStartZ)
-			break
-		}
-		e.currentStepTicks -= offset
-		e.stepStartX, e.stepStartY, e.stepStartZ = float64(step.X), float64(step.Y), float64(step.Z)
-		e.positionSteps = e.positionSteps[1:]
-	}
-	if len(e.positionSteps) == 0 {
-		e.physicsX, e.physicsY, e.physicsZ = e.X, e.Y, e.Z
-	}
-	interval := e.interpolationInterval()
-	targetSpeed := max(e.remainingTicks/interval, float32(1))
-	e.interpolationSpeed += (float32(1) / interval) * (targetSpeed - e.interpolationSpeed)
-	ticks := e.interpolationSpeed
-	if ticks >= e.remainingTicks {
-		ticks = e.remainingTicks
-		e.interpolationSpeed = 1
-	}
-	e.currentStepTicks += ticks
+func (e *Entity) tickPositionPath(ticks float32) {
+	advance := ticks * e.totalWeight / e.remainingTicks
+	e.totalWeight -= advance
 	e.remainingTicks -= ticks
+	for len(e.positionSteps) > 0 && e.remainingTicks > 0 {
+		step := e.positionSteps[0]
+		if advance < e.currentStepWeight {
+			alpha := float64(advance / e.currentStepWeight)
+			if alpha > 0 {
+				e.physicsX += alpha * (float64(step.X) - e.physicsX)
+				e.physicsY += alpha * (float64(step.Y) - e.physicsY)
+				e.physicsZ += alpha * (float64(step.Z) - e.physicsZ)
+			}
+			e.currentStepWeight -= advance
+			return
+		}
+		advance -= e.currentStepWeight
+		e.physicsX, e.physicsY, e.physicsZ = float64(step.X), float64(step.Y), float64(step.Z)
+		e.positionSteps = e.positionSteps[1:]
+		if len(e.positionSteps) > 0 {
+			e.currentStepWeight = float32(e.positionSteps[0].TickOffset)
+		}
+	}
+	e.physicsX, e.physicsY, e.physicsZ = e.X, e.Y, e.Z
+	e.cancelPath()
 }
 
 // TickPhysics advances remote collision positions once per client game tick.
@@ -176,7 +182,7 @@ func (m *Module) TickPhysics() {
 	for _, id := range m.entityOrder {
 		e := m.entities[id]
 		if len(e.positionSteps) > 0 {
-			e.tickPositionPath()
+			e.tickPositionPath(m.relativeTickSpeed)
 		} else if e.interpolationSteps > 0 {
 			alpha := 1 / float64(e.interpolationSteps)
 			e.physicsX += alpha * (e.X - e.physicsX)
@@ -246,8 +252,7 @@ func (e *Entity) BoundingBox() collisions.AABB {
 	if e.TypeName == "minecraft:shulker" {
 		// Shulker.getPhysicalPeek uses the same float sine table as Mth.sin.
 		angle := float32(float32(0.5)+e.peekAmount) * float32(math.Pi)
-		index := int(float64(angle)*10430.378350470453) & 65535
-		sine := float32(math.Sin(float64(index) / 10430.378350470453))
+		sine, _ := trig.SinCos(float64(angle))
 		peek := float64(float32(0.5)-sine*float32(0.5)) * float64(scale)
 		switch metadataInt(e, dataentities.ShulkerIndexAttachFace) { // lid opens opposite the attached face
 		case 0:

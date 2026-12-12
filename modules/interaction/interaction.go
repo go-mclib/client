@@ -134,7 +134,7 @@ func blockReachPoint(w *world.Module, col *collisions.Module, ex, ey, ez float64
 	return hit, face, withinReach, !math.IsInf(best, 1)
 }
 
-// UseEntity sends the 26.3 entity interaction record, including the hit point
+// UseEntity sends the entity interaction record, including the hit point
 // relative to the entity and actual secondary-action state. It is not an attack.
 func UseEntity(c *client.Client, entityID int32, hand int, send func(jp.Packet) error) error {
 	me, w, col, err := modules(c, hand, send)

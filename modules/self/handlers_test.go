@@ -112,14 +112,14 @@ func TestLoginPacketTracksRespawnAndGameModeChanges(t *testing.T) {
 	m.vitals.Health = 3
 
 	death := ns.PrefixedOptional[ns.GlobalPos]{Present: true, Value: ns.GlobalPos{Dimension: "minecraft:overworld", Pos: ns.Position{X: 1, Y: 2, Z: 3}}}
-	m.handleRespawn(mustWire(t, &packets.S2CRespawn{DimensionType: 1, DimensionName: "minecraft:the_nether", HashedSeed: 42, GameMode: 0, PreviousGameMode: -1, DeathLocation: death, PortalCooldown: 5, SeaLevel: 32}))
+	m.handleRespawn(mustWire(t, &packets.S2CRespawn{DimensionType: 1, DimensionName: "minecraft:the_nether", IsFlat: true, GameMode: 0, PreviousGameMode: -1, DeathLocation: death, PortalCooldown: 5, SeaLevel: 32}))
 	m.handleGameEvent(mustWire(t, &packets.S2CGameEvent{Event: packets.GameEventChangeGameMode, Value: 1}))
 
 	login := m.LoginPacket()
 	if login.EntityID != 9 || login.MaxPlayers != 20 || !login.EnforcesSecureChat {
 		t.Fatalf("respawn lost login-only fields: %+v", login)
 	}
-	if login.DimensionType != 1 || login.DimensionName != "minecraft:the_nether" || login.HashedSeed != 42 || login.PortalCooldown != 5 || login.SeaLevel != 32 || login.DeathLocation != death {
+	if login.DimensionType != 1 || login.DimensionName != "minecraft:the_nether" || !login.IsFlat || login.PortalCooldown != 5 || login.SeaLevel != 32 || login.DeathLocation != death {
 		t.Fatalf("respawn fields not applied: %+v", login)
 	}
 	if login.GameMode != 1 || login.PreviousGameMode != 0 || m.Gamemode() != 1 {

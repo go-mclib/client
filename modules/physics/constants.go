@@ -44,9 +44,6 @@ const (
 	// float: 0.21600002F literal in getFrictionInfluencedSpeed
 	frictionSpeedFactor = float64(float32(0.21600002))
 
-	// float: Block.getFriction() returns float, default 0.6F
-	defaultBlockFriction = float64(float32(0.6))
-
 	// double: Attributes.SNEAKING_SPEED default is 0.3 (double in attribute system)
 	sneakingSpeedFactor = 0.3
 

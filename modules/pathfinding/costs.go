@@ -95,6 +95,8 @@ var dangerCosts = map[string]float64{
 	"minecraft:soul_fire":        100,
 	"minecraft:wither_rose":      100,
 	"minecraft:ice":              3,
+	"minecraft:frosted_ice":      3,
+	"minecraft:brittle_ice":      20,
 	"minecraft:packed_ice":       3,
 	"minecraft:blue_ice":         4,
 }

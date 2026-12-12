@@ -14,6 +14,7 @@ import (
 	"github.com/go-mclib/client/modules/physics"
 	"github.com/go-mclib/client/modules/self"
 	"github.com/go-mclib/data/packets"
+	"github.com/go-mclib/data/trig"
 	jp "github.com/go-mclib/protocol/javaproto"
 	ns "github.com/go-mclib/protocol/javaproto/wire"
 )
@@ -188,11 +189,7 @@ func (m *Module) IsInCrosshair(entityID int32) bool {
 
 	ox, oy, oz := m.self.EyePosition()
 	yaw, pitch := m.self.Rotation()
-	yawRad := float64(yaw) * math.Pi / 180
-	pitchRad := float64(pitch) * math.Pi / 180
-	dx := -math.Sin(yawRad) * math.Cos(pitchRad)
-	dy := -math.Sin(pitchRad)
-	dz := math.Cos(yawRad) * math.Cos(pitchRad)
+	dx, dy, dz := trig.ViewVector(yaw, pitch)
 
 	_, hit := e.BoundingBox().RayIntersect(ox, oy, oz, dx, dy, dz, m.reach())
 	return hit

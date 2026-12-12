@@ -65,6 +65,12 @@ func TestItemUseVanillaWireAndNoPrediction(t *testing.T) {
 	if wire[1].PacketID != packetids.C2SPlayerActionID || !bytes.Equal(wire[1].Data, []byte{6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
 		t.Fatalf("release did not use action6/origin/down/sequence0: %+v", wire[1])
 	}
+	if err := CancelItemUse(send); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire) != 3 || wire[2].PacketID != packetids.C2SPlayerActionID || !bytes.Equal(wire[2].Data, []byte{7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
+		t.Fatalf("wrong cancellation packet: %+v", wire)
+	}
 	if me.UsingItem() || inv.Offhand().Count != 1 {
 		t.Fatal("sending use fabricated authoritative item use or consumption")
 	}

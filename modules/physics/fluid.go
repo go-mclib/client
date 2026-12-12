@@ -21,6 +21,7 @@ var (
 	effectDolphinsGrace    = registries.MobEffect.Get("minecraft:dolphins_grace")
 	fluidIceBlockID        = blocks.ID("minecraft:ice")
 	fluidFrostedIceBlockID = blocks.ID("minecraft:frosted_ice")
+	fluidBrittleIceBlockID = blocks.ID("minecraft:brittle_ice")
 )
 
 // The pose eye height and dimension fast-lava flag are supplied by the tick
@@ -47,15 +48,26 @@ type fluidTracker struct {
 	count      int
 }
 
-func (t *fluidTracker) impulse(velX, velZ, scale float64) (x, y, z float64) {
+func (t *fluidTracker) impulse(scale float64) (x, y, z float64) {
 	if t.count == 0 || t.x*t.x+t.y*t.y+t.z*t.z < float64(float32(1e-5)) {
 		return 0, 0, 0
 	}
 	// Vanilla first averages, then scales; do not fold the two operations.
 	inverseCount := 1 / float64(t.count)
 	x, y, z = t.x*inverseCount, t.y*inverseCount, t.z*inverseCount
-	x, y, z = x*scale, y*scale, z*scale
-	if math.Abs(velX) < 0.003 && math.Abs(velZ) < 0.003 && math.Sqrt(x*x+y*y+z*z) < 0.0045000000000000005 {
+	return x * scale, y * scale, z * scale
+}
+
+// Vanilla checks the horizontal velocity after combining all fluid impulses.
+func combinedImpulse(water, lava fluidTracker, velX, velZ, lavaScale float64) (x, y, z float64) {
+	x, y, z = water.impulse(waterFlowScale)
+	lx, ly, lz := lava.impulse(lavaScale)
+	x, y, z = x+lx, y+ly, z+lz
+	vx, vz := velX+x, velZ+z
+	if vx*vx+vz*vz >= 9e-6 {
+		return
+	}
+	if length := math.Sqrt(x*x + y*y + z*z); length > float64(float32(1e-5)) && length < 0.0045000000000000005 {
 		x, y, z = normalizeFluidVector(x, y, z)
 		x, y, z = x*0.0045000000000000005, y*0.0045000000000000005, z*0.0045000000000000005
 	}
@@ -73,7 +85,7 @@ func scanFluids(w fluidBlockReader, x, y, z, width, height, eyeHeight float64) (
 	for bx := int(math.Floor(minX)); bx < int(math.Ceil(maxX)); bx++ {
 		for by := int(math.Floor(minY)); by < int(math.Ceil(maxY)); by++ {
 			for bz := int(math.Floor(minZ)); bz < int(math.Ceil(maxZ)); bz++ {
-				kind, _, _ := blocks.FluidState(w.GetBlock(bx, by, bz))
+				kind, amount, falling := blocks.FluidState(w.GetBlock(bx, by, bz))
 				if kind == 0 {
 					continue
 				}
@@ -85,8 +97,10 @@ func scanFluids(w fluidBlockReader, x, y, z, width, height, eyeHeight float64) (
 				if kind == fluidLava {
 					t = &lava
 				}
-				if bx == eyeX && bz == eyeZ && eyeY >= float64(by) && eyeY <= top {
-					t.eyesInside = true
+				if bx == eyeX && bz == eyeZ && eyeY >= float64(by) && eyeY <= float64(by+1) {
+					if eyeY <= top || amount == 8 && !falling && blocks.IsFaceSturdy(w.GetBlock(bx, by+1, bz), 0) {
+						t.eyesInside = true
+					}
 				}
 				t.height = max(t.height, top-y)
 				fx, fy, fz := getFluidFlow(w, kind, bx, by, bz)
@@ -124,13 +138,11 @@ func (m *Module) updateFluidState(x, y, z, height float64) {
 	if m.self.IsFlying() {
 		return
 	}
-	fx, fy, fz := water.impulse(m.velX, m.velZ, waterFlowScale)
-	m.velX, m.velY, m.velZ = m.velX+fx, m.velY+fy, m.velZ+fz
 	scale := lavaFlowScale
 	if m.fluid.fastLava {
 		scale = fastLavaFlowScale
 	}
-	fx, fy, fz = lava.impulse(m.velX, m.velZ, scale)
+	fx, fy, fz := combinedImpulse(water, lava, m.velX, m.velZ, scale)
 	m.velX, m.velY, m.velZ = m.velX+fx, m.velY+fy, m.velZ+fz
 }
 
@@ -191,7 +203,7 @@ func getFluidFlow(w fluidBlockReader, kind uint8, bx, by, bz int) (flowX, flowY,
 func fluidSolidFace(state int32, kind uint8, face int) bool {
 	neighborKind, _, _ := blocks.FluidState(state)
 	blockID := blocks.StateBlockID(state)
-	return neighborKind != kind && blockID != fluidIceBlockID && blockID != fluidFrostedIceBlockID && blocks.IsFaceSturdy(state, face)
+	return neighborKind != kind && blockID != fluidIceBlockID && blockID != fluidFrostedIceBlockID && blockID != fluidBrittleIceBlockID && blocks.IsFaceSturdy(state, face)
 }
 
 func normalizeFluidVector(x, y, z float64) (float64, float64, float64) {
@@ -278,7 +290,7 @@ func (f *fluidState) jumpThreshold() float64 {
 }
 
 func (m *Module) jumpOutOfFluid(x, y, z, height, startY float64) {
-	if !m.horizontalCollision {
+	if !m.horizontalCollision || !m.jumping && !m.swimming {
 		return
 	}
 	box := collisions.EntityAABB(x, y, z, m.bodyWidth(), height).Move(m.velX, m.velY+float64(float32(0.6))-y+startY, m.velZ)

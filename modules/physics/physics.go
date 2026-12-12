@@ -285,7 +285,7 @@ func (m *Module) HandlePacket(pkt *jp.WirePacket) {
 		return
 	}
 	switch pkt.PacketID {
-	case packetids.S2CSetEntityMotionID:
+	case packetids.S2CSetEntityMotionID, packetids.S2CAddEntityMotionID:
 		m.handleEntityMotion(pkt)
 	}
 }
@@ -296,14 +296,22 @@ func (m *Module) handleEntityMotion(pkt *jp.WirePacket) {
 	if id, err := ns.NewReader(pkt.Data).ReadVarInt(); err != nil || int32(id) != m.self.EntityID() {
 		return
 	}
-	var d packets.S2CSetEntityMotion
-	if !m.client.Decode(pkt, &d) {
+	if pkt.PacketID == packetids.S2CAddEntityMotionID {
+		var d packets.S2CAddEntityMotion
+		if !m.client.Decode(pkt, &d) {
+			return
+		}
+		m.mu.Lock()
+		m.setVelocity(m.velX+d.Impulse.X, m.velY+d.Impulse.Y, m.velZ+d.Impulse.Z)
+		m.mu.Unlock()
 		return
 	}
-
-	m.mu.Lock()
-	m.setVelocity(d.Velocity.X, d.Velocity.Y, d.Velocity.Z)
-	m.mu.Unlock()
+	var d packets.S2CSetEntityMotion
+	if m.client.Decode(pkt, &d) {
+		m.mu.Lock()
+		m.setVelocity(d.Velocity.X, d.Velocity.Y, d.Velocity.Z)
+		m.mu.Unlock()
+	}
 }
 
 // setVelocity applies server-authored velocity. Like Entity.setDeltaMovement it
@@ -440,12 +448,11 @@ func (m *Module) tick() {
 		m.onGround = false
 	}
 	col.SetPlayerContext(s.Sneaking(), m.fallDistance, m.canWalkOnPowderSnow())
-	previousEyeInWater := m.fluid.eyeInWater
 	m.fluid.eyeHeight, m.fluid.fastLava = m.eyeHeight(), m.fastLava()
 	playerHeight := m.bodyHeight()
 	m.updateFluidState(x, y, z, playerHeight)
-	m.updateSwimming(previousEyeInWater, x, y, z)
-	forward, strafe, _ := m.processInput(s, x, y, z, previousEyeInWater)
+	m.updateSwimming(x, y, z)
+	forward, strafe, _ := m.processInput(s, x, y, z)
 	if !s.IsSpectator() {
 		m.nudgeOutOfCorners(col, x, y, z, playerHeight)
 	}
@@ -515,7 +522,7 @@ func (m *Module) tickEffectsAndCallbacks(s *self.Module) {
 }
 
 // processInput applies vanilla input processing and resolves the effective player height.
-func (m *Module) processInput(s *self.Module, x, y, z float64, previousEyeInWater bool) (forwardImpulse, strafeImpulse, playerHeight float64) {
+func (m *Module) processInput(s *self.Module, x, y, z float64) (forwardImpulse, strafeImpulse, playerHeight float64) {
 	playerHeight = m.bodyHeight()
 	if s.Sleeping() {
 		return 0, 0, playerHeight
@@ -524,7 +531,7 @@ func (m *Module) processInput(s *self.Module, x, y, z float64, previousEyeInWate
 	crouching := !s.IsFlying() && !m.swimming &&
 		m.collisions.CanFitAt(x, y, z, width, float64(float32(collisions.PlayerSneakingHeight)*scale)) &&
 		(s.Sneaking() || !m.collisions.CanFitAt(x, y, z, width, float64(float32(collisions.PlayerHeight)*scale)))
-	m.updateSprinting(crouching, previousEyeInWater)
+	m.updateSprinting(crouching)
 	slowFactor := 1.0
 	if crouching || m.poseHeight == collisions.PlayerWidth && !m.swimming {
 		slowFactor = s.AttributeValue("minecraft:sneaking_speed", sneakingSpeedFactor)
@@ -597,8 +604,13 @@ func (m *Module) collideAndMove(s *self.Module, col *collisions.Module, x, y, z,
 	}
 	if m.onGround {
 		m.fallDistance = 0
-	} else if adjY < 0 {
-		m.fallDistance -= adjY
+	} else {
+		m.fallDistance -= min(0, adjY)
+		if m.fluid.waterHeight > 0 {
+			m.fallDistance = 0
+		} else if m.fluid.lavaHeight > 0 {
+			m.fallDistance *= 0.5
+		}
 	}
 	if dy != 0 && vCol || m.horizontalCollision {
 		restitution := entityBounciness(s)

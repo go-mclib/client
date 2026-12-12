@@ -2,7 +2,7 @@
 
 A higher-level framework for building Minecraft (chat)bots with Go.
 
-Targets Minecraft Java Edition **26.3 (protocol 777)** only.
+Targets Minecraft Java Edition **26.4 (protocol 778)** only.
 
 ## Dependency Chain
 
@@ -23,13 +23,15 @@ The SDK provides session-scoped chat, world, inventory, physics, navigation and 
 - [x] Authoritative inventory and open-container snapshots; stack moves, splits, swaps, sorting, exact drops, hotbar selection and cursor recovery;
 - [ ] Menu-specific crafting and automated trade execution;
 - [x] Loaded-entity observation, interaction and cooldown-aware combat;
-- [x] Vanilla 26.3 collision shapes, stair stepping, fluids, entity pushing and special-block movement;
+- [x] Vanilla 26.4 collision shapes, stair stepping, fluids, entity pushing and special-block movement;
 - [x] Cancellable, streamed-terrain A* navigation with velocity-aware steering and changed-terrain recovery;
 - [x] Send-only Simple Voice Chat (`modules/voicechat`): per-connection secret negotiation and an encrypted UDP session transmitting Opus frames.
 
 The client itself drives login, configuration and play (keep-alive, encryption, compression, transfers); `modules/protocol` only caches the configuration data the server sent. Each connection phase is a `client.Session` (`Client.Session()`), whose context ends on disconnect and on a server transfer: `Session.Write(ctx, p)` writes immediately, `Session.Send(ctx, p)` queues on the connection's ordered writer without blocking and reports completion on the returned channel. Work bound to a session can never act on a replacement connection. `client.NewSimulator(c)` drives the lifecycle without a server for module and bot tests. `botcli` provides the standard bot flags, default modules and `RunInteractive`, a terminal UI with chat input.
 
 Context-aware sends reject stale sessions and bound queue waits. Packet submission alone is not proof of a server-side effect; consumers must observe the appropriate world, inventory or entity confirmation.
+
+For cross-server transfers, set `Client.AllowTransfer` before connecting. Return true only for trusted hosts and ports: a transfer sends the server's connection properties and carries cookies to the new host. The default refuses redirects. Ordinary reconnects return to the original address without cookies. A same-connection switch back to configuration does not require this callback.
 
 Physics uses the vanilla float-rounded dimensions and movement arithmetic, full collision geometry (including 1.5-block fences/walls/closed gates), authoritative velocity packets, and ordered teleport/tick updates. Water/lava currents, swimming, slime/beds, honey, webs, powder snow and bubble columns are modeled. Moving-piston block-entity progress and direct shulker-lid displacement are not modeled; this is not a guarantee of compatibility with every anticheat plugin.
 
@@ -53,11 +55,11 @@ Remote living-entity collision positions follow timed movement paths (including 
 
 Legacy `ContainerClick`, `RightClick`, `ShiftClick` and `SwapToHotbar` also wait for authoritative synchronization. Call them outside dispatch callbacks. `RequestHotbarSwap` and `SelectHotbar` remain nonblocking for queued physics-tick senders; they reject conflicting transactions and fence stale sessions. Generic transactions do not promise crafting/output-slot side effects or unknown menu layouts. Container opening is a separate interaction, not a read of hidden contents.
 
-`interaction.UseBlock` and `interaction.UseEntity` right-click using main/offhand, observed geometry, interaction-range attributes and loaded line of sight. Pass the captured session's send callback; a physics caller can queue packets without waiting for the network. Packet submission is not confirmation: observe a server-opened menu, block change, passenger update or another appropriate effect. Entity interaction uses the vanilla 26.3 interaction record, not the old attack/interact discriminator. Successful attack/use requests do not send an additional punch.
+`interaction.UseBlock` and `interaction.UseEntity` right-click using main/offhand, observed geometry, interaction-range attributes and loaded line of sight. Pass the captured session's send callback; a physics caller can queue packets without waiting for the network. Packet submission is not confirmation: observe a server-opened menu, block change, passenger update or another appropriate effect. Entity interaction uses the vanilla 26.4 interaction record, not the old attack/interact discriminator. Successful attack/use requests do not send an additional punch.
 
 `world.FindBlocks(ctx, BlockQuery{...})` returns nearest loaded matches by block-center distance, exact block names and/or attached wall-sign text. Radius is 1–128 and limit 1–50. `Complete` reports observation coverage; `Truncated` reports omitted known matches, not unknown terrain. `ContainerLabels` follows ordinary wall-sign facing to its supporting container and returns independent front/back text snapshots. Standing/hanging or merely nearby signs do not label containers; sign text is untrusted data. `GetBlockEntity` also returns an owned snapshot.
 
-`interaction.BeginItemUse` submits one main/offhand use request with the current aim; `ReleaseItemUse` submits the vanilla release packet. Consumers own hold duration and cancellation, must preserve begin/release ordering with the captured session transport, and should observe `self.UsingItem`, inventory and other server effects. Cleanup release needs a surviving session context, not a cancelled job context; direct inventory mutation must wait behind it. Holding a bow then releasing can fire; food and drinks can finish naturally. An acknowledgement alone does not prove consumption or firing. `physics.QueuePacketDone(ctx, pkt)` queues behind the tick loop's movement packets and reports when the packet reached the transport (not a server acknowledgement).
+`interaction.BeginItemUse` submits one main/offhand use request with the current aim; `ReleaseItemUse` triggers the release effect, while `CancelItemUse` stops use without triggering it. Consumers own hold duration and cancellation, must preserve begin/release ordering with the captured session transport, and should observe `self.UsingItem`, inventory and other server effects. Cleanup needs a surviving session context, not a cancelled job context; direct inventory mutation must wait behind it. Holding a bow then releasing can fire; food and drinks can finish naturally. An acknowledgement alone does not prove consumption or firing. `physics.QueuePacketDone(ctx, pkt)` queues behind the tick loop's movement packets and reports when the packet reached the transport (not a server acknowledgement).
 
 `pathfinding.NavigateToContext` accepts a goal even when its chunk is not loaded. Acceptance is asynchronous: `IsNavigating` includes planning and waiting, and `OnNavigationComplete(true)` means arrival at the ultimate goal, never an intermediate frontier. Bounded background searches retain that goal while newly loaded/changed terrain triggers replanning. Steering brakes for actual velocity and slipperiness, validates supported corridors, and excludes failed edges during recovery. `Stop` cancels planning and input synchronously; a frontier without progress eventually fails rather than walking into unknown terrain. `FindPathContext` remains a complete-loaded-route query. Navigation supports walking, steps/stairs, crouched clearance, bounded descents and simulated cardinal jumps; it does not implement autonomous mining, placing/bridging, or specialized swimming/climbing/elytra route planning.
 

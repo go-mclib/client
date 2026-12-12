@@ -23,24 +23,23 @@ type Entity struct {
 	TypeID   int32
 	TypeName string
 
-	X, Y, Z                                              float64
-	Yaw, Pitch                                           float32
-	HeadYaw                                              float32
-	VelX, VelY, VelZ                                     float64
-	OnGround                                             bool
-	Width, Height                                        float64
-	EyeHeight                                            float64
-	SpawnData                                            int32 // extra data from S2CAddEntity (e.g. block state for falling blocks)
-	Metadata                                             entities.Metadata
-	Equipment                                            map[uint8]EquipmentItem
-	physicsX, physicsY, physicsZ                         float64
-	interpolationSteps                                   int
-	positionSteps                                        []packets.PositionStep
-	stepStartX, stepStartY, stepStartZ                   float64
-	currentStepTicks, remainingTicks, interpolationSpeed float32
-	peekAmount                                           float32
-	scoreName                                            string
-	scale                                                float32 // zero until the server synchronizes the scale attribute
+	X, Y, Z                                        float64
+	Yaw, Pitch                                     float32
+	HeadYaw                                        float32
+	VelX, VelY, VelZ                               float64
+	OnGround                                       bool
+	Width, Height                                  float64
+	EyeHeight                                      float64
+	SpawnData                                      int32 // extra data from S2CAddEntity (e.g. block state for falling blocks)
+	Metadata                                       entities.Metadata
+	Equipment                                      map[uint8]EquipmentItem
+	physicsX, physicsY, physicsZ                   float64
+	interpolationSteps                             int
+	positionSteps                                  []packets.PositionStep
+	currentStepWeight, totalWeight, remainingTicks float32
+	peekAmount                                     float32
+	scoreName                                      string
+	scale                                          float32 // zero until the server synchronizes the scale attribute
 }
 
 type Module struct {
@@ -51,12 +50,13 @@ type Module struct {
 	collisions *collisions.Module
 	playerlist *playerlist.Module
 
-	mu          sync.RWMutex
-	entities    map[int32]*Entity
-	entityOrder []int32           // insertion order, matching EntityTickList on the client
-	vehicles    map[int32]int32   // passenger ID -> vehicle ID; includes local player
-	teams       map[string]int32  // team name -> collision rule
-	memberTeams map[string]string // scoreboard entry -> team name
+	mu                sync.RWMutex
+	entities          map[int32]*Entity
+	entityOrder       []int32 // insertion order, matching EntityTickList on the client
+	relativeTickSpeed float32
+	vehicles          map[int32]int32   // passenger ID -> vehicle ID; includes local player
+	teams             map[string]int32  // team name -> collision rule
+	memberTeams       map[string]string // scoreboard entry -> team name
 
 	onEntitySpawn     []func(e *Entity)
 	onEntityRemove    []func(entityID int32)
@@ -85,6 +85,7 @@ func (m *Module) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.clearInstancesLocked()
+	m.relativeTickSpeed = 1
 	m.teams = make(map[string]int32)
 	m.memberTeams = make(map[string]string)
 }
@@ -162,8 +163,35 @@ func (m *Module) HandlePacket(pkt *jp.WirePacket) {
 		m.handleMoveEntityPosRot(pkt)
 	case packetids.S2CMoveEntityRotID:
 		m.handleMoveEntityRot(pkt)
+	case packetids.S2CRotateHeadID:
+		var d packets.S2CRotateHead
+		if m.client.Decode(pkt, &d) {
+			m.mu.Lock()
+			if e := m.entities[int32(d.EntityID)]; e != nil {
+				e.HeadYaw = float32(d.HeadYaw.Degrees())
+			}
+			m.mu.Unlock()
+		}
 	case packetids.S2CSetEntityMotionID:
-		m.handleSetEntityMotion(pkt)
+		var d packets.S2CSetEntityMotion
+		if m.client.Decode(pkt, &d) {
+			m.applyEntityMotion(int32(d.EntityID), d.Velocity, false)
+		}
+	case packetids.S2CAddEntityMotionID:
+		var d packets.S2CAddEntityMotion
+		if m.client.Decode(pkt, &d) {
+			m.applyEntityMotion(int32(d.EntityID), d.Impulse, true)
+		}
+	case packetids.S2CTickingStateID:
+		var d packets.S2CTickingState
+		if m.client.Decode(pkt, &d) {
+			m.mu.Lock()
+			m.relativeTickSpeed = 1
+			if d.TickRate > 20 {
+				m.relativeTickSpeed = float32(d.TickRate) / 20
+			}
+			m.mu.Unlock()
+		}
 	case packetids.S2CEntityPositionSyncID:
 		m.handleEntityPositionSync(pkt)
 	case packetids.S2CSetEntityDataID:
@@ -328,18 +356,16 @@ func (m *Module) handleMoveEntityRot(pkt *jp.WirePacket) {
 	m.mu.Unlock()
 }
 
-func (m *Module) handleSetEntityMotion(pkt *jp.WirePacket) {
-	var d packets.S2CSetEntityMotion
-	if !m.client.Decode(pkt, &d) {
-		return
-	}
-
+func (m *Module) applyEntityMotion(id int32, velocity ns.LpVec3, additive bool) {
 	m.mu.Lock()
-	e := m.entities[int32(d.EntityID)]
+	e := m.entities[id]
 	if e != nil {
-		e.VelX = d.Velocity.X
-		e.VelY = d.Velocity.Y
-		e.VelZ = d.Velocity.Z
+		if additive {
+			velocity.X += e.VelX
+			velocity.Y += e.VelY
+			velocity.Z += e.VelZ
+		}
+		e.VelX, e.VelY, e.VelZ = velocity.X, velocity.Y, velocity.Z
 		if len(m.onEntityVelocity) > 0 {
 			e = cloneEntity(e)
 		}
@@ -363,6 +389,7 @@ func (m *Module) handleEntityPositionSync(pkt *jp.WirePacket) {
 	e := m.entities[int32(d.EntityID)]
 	if e != nil {
 		e.movePath(d.Path, float32(d.Yaw), float32(d.Pitch), true)
+		e.HeadYaw = float32(d.HeadYaw)
 		e.OnGround = bool(d.OnGround)
 		if len(m.onEntityMove) > 0 {
 			e = cloneEntity(e)

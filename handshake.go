@@ -3,7 +3,12 @@ package client
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-mclib/data"
@@ -14,32 +19,111 @@ import (
 	ns "github.com/go-mclib/protocol/javaproto/wire"
 )
 
-// intentLogin is the handshake intent that starts a login.
-const intentLogin = 2
+const (
+	intentLogin    ns.VarInt = 2
+	intentTransfer ns.VarInt = 3
+)
 
-// chatSessionSender is implemented by the chat module: the handshake starts
-// the signed chat session when play begins on an encrypted connection.
+type transferTarget struct {
+	address    string
+	properties url.Values
+	cookies    map[ns.Identifier]ns.ByteArray
+}
+
+func (l *link) cookie(key ns.Identifier) ns.PrefixedOptional[ns.ByteArray] {
+	value, ok := l.cookies[key]
+	return ns.PrefixedOptional[ns.ByteArray]{Present: ok, Value: value}
+}
+
+func (l *link) storeCookie(key ns.Identifier, value ns.ByteArray) {
+	if l.cookies == nil {
+		l.cookies = make(map[ns.Identifier]ns.ByteArray)
+	}
+	l.cookies[key] = value
+}
+
+func (c *Client) transferTo(host string, port int, properties map[ns.String]ns.String) {
+	if c.TreatTransferAsDisconnect || c.AllowTransfer == nil || host == "" || port < 1 || port > 65535 ||
+		strings.ContainsAny(host, "?@/\x00") || !c.AllowTransfer(host, uint16(port)) {
+		_ = c.Disconnect(false)
+		return
+	}
+	query := make(url.Values, len(properties))
+	for k, v := range properties {
+		query.Set(string(k), string(v))
+	}
+	l := c.Session().link
+	l.next = &transferTarget{address: net.JoinHostPort(host, strconv.Itoa(port)), properties: query, cookies: l.cookies}
+}
+
+// chatSessionSender starts signed chat when play begins on an encrypted connection.
 type chatSessionSender interface {
 	SendChatSessionData() error
 }
 
+// parseServerAddress separates [id@]host[:port][?properties] before DNS lookup.
+func parseServerAddress(input string) (string, url.Values, error) {
+	var properties url.Values
+	if i := strings.LastIndexByte(input, '?'); i >= 0 {
+		var err error
+		properties, err = url.ParseQuery(input[i+1:])
+		if err != nil {
+			return "", nil, fmt.Errorf("server properties: %w", err)
+		}
+		for key, values := range properties {
+			properties[key] = values[len(values)-1:]
+		}
+		input = input[:i]
+	}
+	if id, address, ok := strings.Cut(input, "@"); ok {
+		if properties == nil {
+			properties = make(url.Values)
+		}
+		properties.Set("_id", id)
+		input = address
+	}
+	return input, properties, nil
+}
+
+// intentHost preserves the original destination when SRV changes the address.
+// Only the resolver can set _o, not the user-supplied query.
+func intentHost(address string, properties url.Values, host, port string) string {
+	originalHost, originalPort, err := net.SplitHostPort(address)
+	if err != nil {
+		originalHost, originalPort = address, "25565"
+	}
+	properties.Del("_o")
+	if host != originalHost || port != originalPort {
+		if properties == nil {
+			properties = make(url.Values)
+		}
+		properties.Set("_o", originalHost+":"+originalPort)
+	}
+	if len(properties) == 0 {
+		return host
+	}
+	return host + "?" + properties.Encode()
+}
+
 // startLogin sends the handshake and login start on a new connection.
-func (c *Client) startLogin() {
+func (c *Client) startLogin(host string, intent ns.VarInt) error {
 	s := c.Session()
-	host, port := s.ResolvedAddr()
+	_, port := s.ResolvedAddr()
 	portNum, _ := strconv.Atoi(port)
 	transport := s.link.transport
 
-	_ = transport.WritePacket(&packets.C2SIntention{
+	if err := transport.WritePacket(&packets.C2SIntention{
 		ProtocolVersion: data.ProtocolVersion,
 		ServerAddress:   ns.String(host),
 		ServerPort:      ns.Uint16(portNum),
-		Intent:          intentLogin,
-	})
+		Intent:          intent,
+	}); err != nil {
+		return err
+	}
 	transport.SetState(jp.StateLogin)
 
 	ld := c.LoginData()
-	_ = transport.WritePacket(&packets.C2SHello{
+	return transport.WritePacket(&packets.C2SHello{
 		Name:       ns.String(ld.Username),
 		PlayerUUID: ld.UUID,
 	})
@@ -50,7 +134,10 @@ func (c *Client) startLogin() {
 func (c *Client) handleHandshake(connCtx context.Context, state jp.State, pkt *jp.WirePacket) {
 	switch state {
 	case jp.StateLogin:
-		c.handleLogin(connCtx, pkt)
+		if err := c.handleLogin(connCtx, pkt); err != nil {
+			c.Logger.Println("login failed:", err)
+			_ = c.Disconnect(false)
+		}
 	case jp.StateConfiguration:
 		c.handleConfiguration(pkt)
 	case jp.StatePlay:
@@ -64,97 +151,147 @@ func (c *Client) setState(state jp.State) {
 	}
 }
 
-func (c *Client) handleLogin(connCtx context.Context, pkt *jp.WirePacket) {
+type loginOptions struct {
+	keys      *crypto.SessionKeys
+	threshold int
+}
+
+func (l *link) applyOptions(flags ns.Uint8, ack jp.Packet) error {
+	var keys *crypto.SessionKeys
+	var threshold *int
+	if flags&packets.OptionEncryption != 0 {
+		keys = l.login.keys
+		if keys == nil {
+			return errors.New("encryption requested before key exchange")
+		}
+	}
+	if flags&packets.OptionCompression != 0 {
+		threshold = &l.login.threshold
+	}
+	conn := l.transport.Conn()
+	if conn == nil {
+		return ErrNotConnected
+	}
+	if err := conn.ApplyOptions(ack, keys, threshold); err != nil {
+		return err
+	}
+	if keys != nil {
+		l.login.keys = nil
+	}
+	return nil
+}
+
+func (c *Client) handleLogin(ctx context.Context, pkt *jp.WirePacket) error {
+	s := c.Session()
+	if s == nil {
+		return ErrNotConnected
+	}
 	switch pkt.PacketID {
-	case packetids.S2CHelloID:
-		c.handleEncryptionRequest(connCtx, pkt)
+	case packetids.S2CKeyID:
+		if s.link.login.keys != nil || s.Conn() != nil && s.Conn().Encrypted() {
+			return errors.New("duplicate login key exchange")
+		}
+		return c.handleKey(ctx, s.link, pkt)
 	case packetids.S2CLoginDisconnectID:
 		var d packets.S2CLoginDisconnectLogin
 		if err := pkt.ReadInto(&d); err != nil {
-			c.Logger.Println("login disconnect (parse):", err)
-		} else {
-			c.Logger.Printf("login disconnect: %s", d.Reason)
+			return err
 		}
-		_ = c.Disconnect(false)
+		c.Logger.Printf("login disconnect: %s", d.Reason)
+		return c.Disconnect(false)
+	case packetids.S2CSetupCompressionID:
+		var d packets.S2CSetupCompression
+		if err := pkt.ReadInto(&d); err != nil {
+			return err
+		}
+		s.link.login.threshold = int(d.Threshold)
+	case packetids.S2CApplyOptionsID:
+		var d packets.S2CApplyOptions
+		if err := pkt.ReadInto(&d); err != nil {
+			return err
+		}
+		return s.link.applyOptions(d.Options, &packets.C2SOptionsApplied{})
 	case packetids.S2CLoginFinishedID:
-		c.Logger.Println("login successful")
-		_ = c.WritePacket(&packets.C2SLoginAcknowledged{})
-		c.sendBrand()
-		c.sendClientInformation()
+		var d packets.S2CLoginFinished
+		if err := pkt.ReadInto(&d); err != nil {
+			return err
+		}
+		if err := s.link.applyOptions(d.Options, &packets.C2SLoginAcknowledged{}); err != nil {
+			return err
+		}
+		s.link.login = loginOptions{}
 		c.setState(jp.StateConfiguration)
 		c.Logger.Println("switched from login -> configuration state")
-	case packetids.S2CLoginCompressionID:
-		var d packets.S2CLoginCompression
+		return c.sendClientInformation()
+	case packetids.S2CCustomQueryID:
+		var d packets.S2CCustomQuery
 		if err := pkt.ReadInto(&d); err != nil {
-			c.Logger.Println("compression threshold:", err)
-		} else if t := c.transport(); t != nil {
-			t.SetCompressionThreshold(int(d.Threshold))
-			c.Logger.Printf("compression enabled: %d", d.Threshold)
+			return err
 		}
+		return c.WritePacket(&packets.C2SCustomQueryAnswer{MessageID: d.MessageID})
+	case packetids.S2CCookieRequestLoginID:
+		var d packets.S2CCookieRequestLogin
+		if err := pkt.ReadInto(&d); err != nil {
+			return err
+		}
+		return c.WritePacket(&packets.C2SCookieResponseLogin{Key: d.Key, Payload: s.link.cookie(d.Key)})
 	}
+	return nil
 }
 
-func (c *Client) handleEncryptionRequest(connCtx context.Context, pkt *jp.WirePacket) {
-	c.Logger.Println("received encryption request")
-
-	// Before C2SKey the server waits until its login timeout; after it the
-	// stream is unusable. Either way the connection cannot proceed.
-	fail := func(what string, err error) {
-		c.Logger.Printf("%s: %v", what, err)
-		_ = c.Disconnect(false)
+func (c *Client) handleKey(ctx context.Context, l *link, pkt *jp.WirePacket) error {
+	var request packets.S2CKey
+	if err := pkt.ReadInto(&request); err != nil {
+		return err
 	}
-
-	var encReq packets.S2CHello
-	if err := pkt.ReadInto(&encReq); err != nil {
-		fail("parse encryption request", err)
-		return
-	}
-
-	sharedSecret := crypto.NewSharedSecret()
-	encryptedSharedSecret, err := crypto.EncryptWithPublicKey(encReq.PublicKey, sharedSecret)
+	exchange, err := crypto.NewKeyExchange()
 	if err != nil {
-		fail("encrypt shared secret", err)
-		return
+		return err
 	}
-	encryptedVerifyToken, err := crypto.EncryptWithPublicKey(encReq.PublicKey, encReq.VerifyToken)
-	if err != nil {
-		fail("encrypt verify token", err)
-		return
-	}
-
 	c.sessionMu.RLock()
 	sessionClient, ld := c.sessionClient, c.loginData
 	c.sessionMu.RUnlock()
-	if sessionClient != nil {
-		if err := sessionClient.Join(connCtx, ld.AccessToken, ld.UUID, string(encReq.ServerID), sharedSecret, encReq.PublicKey); err != nil {
-			c.Logger.Println("session join warn:", err)
+	keys, err := exchange.ClientKeys(request.ServerKey, crypto.LoginParams{
+		ClientName:         ld.Username,
+		ServerID:           string(request.ServerID),
+		ProtocolVersion:    data.ProtocolVersion,
+		Salt:               int64(request.Salt),
+		ShouldAuthenticate: bool(request.ShouldAuthenticate),
+	})
+	if err != nil {
+		return err
+	}
+	if request.ShouldAuthenticate {
+		if sessionClient == nil {
+			return errors.New("server requires online authentication")
+		}
+		if err := sessionClient.Join(ctx, ld.AccessToken, ld.UUID, keys.AuthenticationDigest); err != nil {
+			return fmt.Errorf("session join: %w", err)
 		}
 	}
-
-	if err := c.WritePacket(&packets.C2SKey{
-		SharedSecret: encryptedSharedSecret,
-		VerifyToken:  encryptedVerifyToken,
-	}); err != nil {
-		fail("send encryption response", err)
-		return
-	}
-
-	conn := c.Conn()
-	if conn == nil {
-		fail("enable encryption", ErrNotConnected)
-		return
-	}
-	if err := conn.EnableEncryption(sharedSecret); err != nil {
-		fail("enable encryption", err)
-		return
-	}
-	c.Logger.Println("encryption enabled")
+	l.login.keys = keys
+	return l.transport.WritePacket(&packets.C2SKey{ClientKey: exchange.PublicKey, Signature: keys.Signature})
 }
 
 func (c *Client) handleConfiguration(pkt *jp.WirePacket) {
 	switch pkt.PacketID {
 	case packetids.S2CSelectKnownPacksID:
 		_ = c.WritePacket(&packets.C2SSelectKnownPacks{})
+	case packetids.S2CTransferConfigurationID:
+		var d packets.S2CTransferConfiguration
+		if c.Decode(pkt, &d) {
+			c.transferTo(string(d.Host), int(d.Port), d.Properties)
+		}
+	case packetids.S2CStoreCookieConfigurationID:
+		var d packets.S2CStoreCookieConfiguration
+		if c.Decode(pkt, &d) {
+			c.Session().link.storeCookie(d.Key, d.Payload)
+		}
+	case packetids.S2CCookieRequestConfigurationID:
+		var d packets.S2CCookieRequestConfiguration
+		if c.Decode(pkt, &d) {
+			_ = c.WritePacket(&packets.C2SCookieResponseConfiguration{Key: d.Key, Payload: c.Session().link.cookie(d.Key)})
+		}
 	case packetids.S2CDisconnectConfigurationID:
 		var d packets.S2CDisconnectConfiguration
 		if err := pkt.ReadInto(&d); err != nil {
@@ -196,6 +333,21 @@ func (c *Client) handleConfiguration(pkt *jp.WirePacket) {
 
 func (c *Client) handlePlay(connCtx context.Context, pkt *jp.WirePacket) {
 	switch pkt.PacketID {
+	case packetids.S2CTransferPlayID:
+		var d packets.S2CTransferPlay
+		if c.Decode(pkt, &d) {
+			c.transferTo(string(d.Host), int(d.Port), d.Properties)
+		}
+	case packetids.S2CStoreCookiePlayID:
+		var d packets.S2CStoreCookiePlay
+		if c.Decode(pkt, &d) {
+			c.Session().link.storeCookie(d.Key, d.Payload)
+		}
+	case packetids.S2CCookieRequestPlayID:
+		var d packets.S2CCookieRequestPlay
+		if c.Decode(pkt, &d) {
+			_ = c.WritePacket(&packets.C2SCookieResponsePlay{Key: d.Key, Payload: c.Session().link.cookie(d.Key)})
+		}
 	case packetids.S2CDisconnectPlayID:
 		var d packets.S2CDisconnectPlay
 		if err := pkt.ReadInto(&d); err == nil {
@@ -232,8 +384,23 @@ func (c *Client) handlePlay(connCtx context.Context, pkt *jp.WirePacket) {
 	}
 }
 
-func (c *Client) sendClientInformation() {
-	_ = c.WritePacket(&packets.C2SClientInformationConfiguration{
+func (c *Client) sendClientInformation() error {
+	w := ns.NewWriter()
+	if err := w.WriteString(ns.String(cmp.Or(c.Brand, "vanilla"))); err != nil {
+		return err
+	}
+	if err := c.WritePacket(&packets.C2SCustomPayloadConfiguration{
+		Channel: "minecraft:brand", Data: w.Bytes(),
+	}); err != nil {
+		return err
+	}
+	// ModListPayload.createClient sends an empty map.
+	if err := c.WritePacket(&packets.C2SCustomPayloadConfiguration{
+		Channel: "minecraft:mod_list", Data: []byte{0},
+	}); err != nil {
+		return err
+	}
+	return c.WritePacket(&packets.C2SClientInformationConfiguration{
 		Locale:              ns.String(c.Locale),
 		ViewDistance:        ns.Int8(c.ViewDistance),
 		ChatMode:            0,
@@ -243,16 +410,5 @@ func (c *Client) sendClientInformation() {
 		EnableTextFiltering: false,
 		AllowServerListings: true,
 		ParticleStatus:      2,
-	})
-}
-
-func (c *Client) sendBrand() {
-	w := ns.NewWriter()
-	if err := w.WriteString(ns.String(cmp.Or(c.Brand, "vanilla"))); err != nil {
-		return
-	}
-	_ = c.WritePacket(&packets.C2SCustomPayloadConfiguration{
-		Channel: ns.Identifier("minecraft:brand"),
-		Data:    ns.ByteArray(w.Bytes()),
 	})
 }

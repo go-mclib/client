@@ -12,11 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-mclib/data/packetids"
 	"github.com/go-mclib/data/packets"
 )
 
 // testServer accepts TCP connections; closeConns decides whether each accepted
-// connection is closed immediately (ending the client's session) or held open.
+// connection is closed after login start (ending the session) or held open.
 type testServer struct {
 	listener net.Listener
 	mu       sync.Mutex
@@ -37,6 +38,9 @@ func newTestServer(t *testing.T, closeConns bool) *testServer {
 				return
 			}
 			if closeConns {
+				// Close after both writes: a reset during startup is not an established session.
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				fakeServer{t: t, conn: conn}.expect(packetids.C2SIntentionID, packetids.C2SHelloID)
 				_ = conn.Close()
 				continue
 			}
